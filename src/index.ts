@@ -193,6 +193,82 @@ function parseResultItem(ev: any, teamId: string) {
   };
 }
 
+/**
+ * MLS Round One is a best-of-3 series. ESPN lists every possible game up front,
+ * including the "if necessary" Game 3 (sometimes with a real kickoff time).
+ * Keep only games that are guaranteed to be played given the current series score:
+ *
+ *   winsNeeded = floor(total / 2) + 1
+ *   guaranteed = winsNeeded - leaderWins
+ *
+ * e.g. best-of-3: 0-0 → 2 games, 1-0 → 1 game, 1-1 → 1 game (Game 3), 2-x → 0.
+ * Single-game rounds (no `series`, or totalCompetitions <= 1) pass through untouched.
+ */
+function filterGuaranteedSeriesGames(upcoming: any[], allEvents: any[]): any[] {
+  const seriesKey = (e: any) => {
+    const comp = e.competitions?.[0];
+    const ids = (comp?.competitors || []).map((c: any) => c.id).sort().join("-");
+    return `${e.season?.slug ?? ""}|${ids}`;
+  };
+
+  // Remaining guaranteed games per series, computed lazily.
+  const remaining = new Map<string, number>();
+
+  const guaranteedFor = (e: any): number => {
+    const key = seriesKey(e);
+    const cached = remaining.get(key);
+    if (cached !== undefined) return cached;
+
+    const series = e.competitions?.[0]?.series;
+    const total = Number(series?.totalCompetitions ?? 0);
+    let result = Infinity;
+
+    if (series?.completed) {
+      result = 0;
+    } else if (total > 1) {
+      const winsNeeded = Math.floor(total / 2) + 1;
+
+      // Leader's wins: prefer ESPN's note ("CLB leads series 1-0", "Series tied 1-1"),
+      // otherwise count winners of completed games in the same series.
+      let leaderWins = -1;
+      const notes: any[] = e.competitions?.[0]?.notes || [];
+      for (const n of notes) {
+        const m = String(n?.headline ?? n?.text ?? "").match(/series.*?(\d+)\s*-\s*(\d+)/i);
+        if (m) {
+          leaderWins = Math.max(Number(m[1]), Number(m[2]));
+          break;
+        }
+      }
+      if (leaderWins < 0) {
+        const wins: Record<string, number> = {};
+        for (const done of allEvents) {
+          if (seriesKey(done) !== key) continue;
+          const comp = done.competitions?.[0];
+          if (!(comp?.status?.type?.completed || comp?.status?.type?.state === "post")) continue;
+          const winner = (comp?.competitors || []).find((c: any) => c.winner === true);
+          if (winner) wins[winner.id] = (wins[winner.id] ?? 0) + 1;
+        }
+        leaderWins = Math.max(0, ...Object.values(wins));
+      }
+
+      result = Math.max(0, winsNeeded - leaderWins);
+    }
+
+    remaining.set(key, result);
+    return result;
+  };
+
+  const used = new Map<string, number>();
+  return upcoming.filter((e) => {
+    const key = seriesKey(e);
+    const limit = guaranteedFor(e);
+    const count = used.get(key) ?? 0;
+    if (count >= limit) return false;
+    used.set(key, count + 1);
+    return true;
+  });
+}
+
 // ── Data Fetcher ──────────────────────────────────────────────────────────────
 
 async function getTeamData(teamId: string) {
@@ -396,11 +472,14 @@ async function getTeamData(teamId: string) {
           }
         }
 
-        if (uniqueUpcoming.length > 0) {
-          for (const ev of uniqueUpcoming.slice(0, 3)) {
+        // Drop "if necessary" games from best-of-N series (e.g. Round One best-of-3).
+        const guaranteedUpcoming = filterGuaranteedSeriesGames(uniqueUpcoming, allEvents);
+
+        if (guaranteedUpcoming.length > 0) {
+          for (const ev of guaranteedUpcoming.slice(0, 3)) {
             nextGames.push(parseGameItem(ev, teamId));
           }
-        } else if (nextEv.competitions?.[0]?.timeValid !== false) {
+        } else if (uniqueUpcoming.length === 0 && nextEv.competitions?.[0]?.timeValid !== false) {
           // Fallback to nextEv directly if scoreboard didn't catch it
           nextGames.push(parseGameItem(nextEv, teamId));
         }
